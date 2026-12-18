@@ -15,16 +15,25 @@ on:
         description: "unslothai/llama.cpp source tarball URL"
         required: false
         default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz"
-      prebuilt_cuda_url:
-        description: "Prebuilt CUDA 13 app archive URL (for libggml-cuda.so)"
+      prebuilt_linux_cuda_url:
+        description: "Prebuilt Linux CUDA 13 app archive URL"
         required: false
         default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz"
+      prebuilt_win_cuda_url:
+        description: "Prebuilt Windows CUDA 13 app archive URL"
+        required: false
+        default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-windows-x64-cuda13-newer.zip"
+      target:
+        description: "Target OS to build (all, linux, windows)"
+        required: false
+        default: "all"
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-linux:
+    if: ${{ inputs.target == '' || inputs.target == 'all' || inputs.target == 'linux' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -79,7 +88,7 @@ jobs:
 
       - name: Fetch prebuilt libggml-cuda.so & Package
         env:
-          PREBUILT_URL: ${{ inputs.prebuilt_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz' }}
+          PREBUILT_URL: ${{ inputs.prebuilt_linux_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz' }}
           SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
           OUT="dist/llama-cpp-dual-ple-cuda13"
@@ -95,6 +104,7 @@ jobs:
           fi
           cp -av "$(dirname "${CUDA_SO}")"/libggml-cuda.so* "${OUT}/"
           cat > "${OUT}/BUILD_INFO.txt" <<INFO
+          os: linux-x64
           base_repo: unslothai/llama.cpp
           source_url: ${SOURCE_URL}
           prebuilt_cuda_url: ${PREBUILT_URL}
@@ -104,7 +114,7 @@ jobs:
           tar -czf "llama-cpp-dual-ple-cuda13.tar.gz" -C dist "llama-cpp-dual-ple-cuda13"
           ls -lh "llama-cpp-dual-ple-cuda13.tar.gz"
 
-      - name: Publish to GitHub Release
+      - name: Publish Linux asset to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || 'llama-cpp-dual-ple-latest' }}
@@ -113,13 +123,99 @@ jobs:
             gh release upload "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz --clobber
           else
             gh release create "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz \
-              --title "llama.cpp Dual-PLE (CUDA 13, Linux x64)" \
-              --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 libggml-cuda.so) built on top of unslothai/llama.cpp b13121-mix-284758d."
+              --title "llama.cpp Dual-PLE (CUDA 13, Linux & Windows x64)" \
+              --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 backend) built on top of unslothai/llama.cpp b13121-mix-284758d."
           fi
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: llama-cpp-dual-ple-cuda13
-          path: llama-cpp-dual-ple-cuda13.tar.gz
-          retention-days: 30
+  build-windows:
+    if: ${{ inputs.target == '' || inputs.target == 'all' || inputs.target == 'windows' }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Dual-PLE patches
+        uses: actions/checkout@v4
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Download unslothai/llama.cpp base source
+        shell: pwsh
+        env:
+          SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
+        run: |
+          if (Test-Path llama-src) { Remove-Item -Recurse -Force llama-src }
+          New-Item -ItemType Directory -Path llama-src | Out-Null
+          curl.exe -fSL "$env:SOURCE_URL" -o source.tar.gz
+          tar.exe -xzf source.tar.gz --strip-components=1 -C llama-src
+          Remove-Item -Force source.tar.gz
+
+      - name: Apply Dual-PLE modified files
+        shell: pwsh
+        run: |
+          Copy-Item -Force patches/llama.cpp/src/models/models.h llama-src/src/models/models.h
+          Copy-Item -Force patches/llama.cpp/src/models/qwen4exp.cpp llama-src/src/models/qwen4exp.cpp
+
+      - name: Configure & Build (MSVC + prebuilt ggml-cuda.dll)
+        shell: pwsh
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake -S llama-src -B build -A x64 `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DGGML_CUDA=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_OPENSSL=OFF
+          cmake --build build --config Release --target llama-server llama-cli llama-perplexity -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Fetch prebuilt ggml-cuda.dll & Package
+        shell: pwsh
+        env:
+          PREBUILT_URL: ${{ inputs.prebuilt_win_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-windows-x64-cuda13-newer.zip' }}
+          SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
+        run: |
+          $out = "dist/llama-cpp-dual-ple-win-x64-cuda13"
+          New-Item -ItemType Directory -Force -Path $out, prebuilt | Out-Null
+          Copy-Item -Force build/bin/Release/* $out/
+          curl.exe -fSL "$env:PREBUILT_URL" -o prebuilt.zip
+          Expand-Archive -Path prebuilt.zip -DestinationPath prebuilt -Force
+          Remove-Item -Force prebuilt.zip
+          $cudaDll = Get-ChildItem -Path prebuilt -Recurse -Filter "ggml-cuda.dll" | Select-Object -First 1
+          if (-not $cudaDll) {
+            Write-Error "ggml-cuda.dll not found in prebuilt archive!"
+            exit 1
+          }
+          Copy-Item -Force (Join-Path $cudaDll.DirectoryName "ggml-cuda*.dll") $out/
+          # Copy bundled CUDA runtime DLLs if present
+          Get-ChildItem -Path $cudaDll.DirectoryName -Filter "*.dll" | Where-Object { $_.Name -match '^(cudart|cublas|nvrtc|libomp|vcruntime|msvcp)' } | ForEach-Object {
+            Copy-Item -Force $_.FullName $out/
+          }
+          @"
+          os: windows-x64
+          base_repo: unslothai/llama.cpp
+          source_url: $env:SOURCE_URL
+          prebuilt_cuda_url: $env:PREBUILT_URL
+          mode: fast-hybrid (recompiled qwen4exp/llama + prebuilt ggml-cuda.dll)
+          built_at: $((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"))
+          "@ | Set-Content -Path (Join-Path $out "BUILD_INFO.txt")
+          Compress-Archive -Path $out -DestinationPath "llama-cpp-dual-ple-win-x64-cuda13.zip" -Force
+          Get-ChildItem "llama-cpp-dual-ple-win-x64-cuda13.zip" | Format-Table Name, Length
+
+      - name: Publish Windows asset to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'llama-cpp-dual-ple-latest' }}
+        run: |
+          if (gh release view $env:TAG 2>$null) {
+            gh release upload $env:TAG llama-cpp-dual-ple-win-x64-cuda13.zip --clobber
+          } else {
+            gh release create $env:TAG llama-cpp-dual-ple-win-x64-cuda13.zip `
+              --title "llama.cpp Dual-PLE (CUDA 13, Linux & Windows x64)" `
+              --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 backend) built on top of unslothai/llama.cpp b13121-mix-284758d."
+          }
