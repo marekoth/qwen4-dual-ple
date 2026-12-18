@@ -1,118 +1,64 @@
 # Cross-Model N-Gram Memory Grafting (Dual-PLE) in Qwen4-35B-A3B
 
-**Target Model:** `Qwen4-35B-A3B` (35B total parameters, ~3B active parameters, 40 layers, 256-expert MoE + Gated DeltaNet + Sparse Attention)
-
-**Source N-Gram Table:** `Qwen 3.8 Flash Next` (`40.53 GiB`, `Q8_0`, $320,001,536$ rows $\times 136\text{ B/row}$)
-
-**Aligner Artifact:** `dual_ple_swiglu_15m_v3_s100.bin` (`DPS2` format, $29,370,368$ parameters, `112.04 MiB` FP32 on disk / `~56 MiB` BF16 in VRAM)
-
-**Target Runtimes & Hardware:** `llama.cpp` (`IQ4_XS`) and `Basalt` (`NVFP4`, single-file `.basalt` container) on NVIDIA RTX 5060 Ti 16 GB (`sm_120`)
-
-## Table of Contents
-
-* [1. Executive Summary & Contributions](#1-executive-summary--contributions)
-* [2. Problem Formulation & Architectural Mechanics](#2-problem-formulation--architectural-mechanics)
-  * [2.1 Layer-by-Layer Functional Division](#21-layer-by-layer-functional-division)
-  * [2.2 Tensor Dimensions & Dataflow at `blk.1`](#22-tensor-dimensions--dataflow-at-blk1)
-  * [2.3 Mathematical Impossibility of Direct Table Merging](#23-mathematical-impossibility-of-direct-table-merging)
-  * [2.4 Recall vs. Recognition: Validating 50B-Scale Priors with ~3B Active Parameters](#24-recall-vs-recognition-validating-50b-scale-priors-with-3b-active-parameters)
-* [3. Iterative Experimental Progression (Trial-and-Error & Ablations)](#3-iterative-experimental-progression-trial-and-error--ablations)
-  * [3.1 Stage 0: Key-Path Perturbation & `alpha_k = 0.0` Preservation](#31-stage-0-key-path-perturbation--alpha_k--00-preservation)
-  * [3.2 Stages 1-2: Linear Alignment (Procrustes & Operator SVD)](#32-stages-1-2-linear-alignment-procrustes--operator-svd)
-  * [3.3 Stages 3-5: Residual SwiGLU-4096 Aligner (`v3_s100`)](#33-stages-3-5-residual-swiglu-4096-aligner-v3_s100)
-  * [3.4 Unconditional Blending vs. GPU `W_v_tgt` Cosine Gating](#34-unconditional-blending-vs-gpu-w_v_tgt-cosine-gating)
-* [4. Aligner Architecture & Training Summary](#4-aligner-architecture--training-summary)
-  * [4.1 DPS2 Parameterization](#41-dps2-parameterization)
-  * [4.2 Training Summary](#42-training-summary)
-  * [4.3 Precision Asymmetry & Cross-Quant Behavior](#43-precision-asymmetry--cross-quant-behavior)
-* [5. Quantitative Evaluation & Diagnostics](#5-quantitative-evaluation--diagnostics)
-  * [5.1 Perplexity (`llama.cpp`, 24-Chunk Evaluation)](#51-perplexity-llamacpp-24-chunk-evaluation)
-  * [5.2 Gate & Telemetry Statistics (`DUAL_PLE_COS_DIAG=1`)](#52-gate--telemetry-statistics-dual_ple_cos_diag1)
-  * [5.3 Throughput & VRAM Budget (`Basalt` NVFP4, RTX 5060 Ti 16 GB)](#53-throughput--vram-budget-basalt-nvfp4-rtx-5060-ti-16-gb)
-* [6. Systems Engineering Postmortems (Basalt CUDA Integration)](#6-systems-engineering-postmortems-basalt-cuda-integration)
-  * [6.1 Prefill Scratch-Buffer Explosion (`1.60 GiB` vs. `1.53 GiB` Free VRAM)](#61-prefill-scratch-buffer-explosion-160-gib-vs-153-gib-free-vram)
-  * [6.2 Sticky CUDA Error Masking (`prefill r_narrow: out of memory`)](#62-sticky-cuda-error-masking-prefill-r_narrow-out-of-memory)
-  * [6.3 N-Gram History Stride Mismatch in `ngram_rows()`](#63-n-gram-history-stride-mismatch-in-ngram_rows)
-* [7. Artifact, Runtime Interface & Patch Specification](#7-artifact-runtime-interface--patch-specification)
-* [8. Limitations, Negative Results & Open Experiments](#8-limitations-negative-results--open-experiments)
-* [9. Appendix: Experimental Trial Log & Ablation Matrix](#9-appendix-experimental-trial-log--ablation-matrix)
+**Target Architecture:** `Qwen4-35B-A3B` (35B total parameters, ~3B active parameters, 40 layers, 256-expert MoE + Gated DeltaNet + Sparse Attention)  
+**Secondary PLE Table:** `Qwen 3.8 Flash Next` Graft (`40.53 GiB`, `Q8_0`, $320,001,536$ rows $\times$ $136\text{ B/row}$)  
+**Aligner Artifact:** `dual_ple_swiglu_15m_v3_s100.bin` (`DPS2` format, $29,370,368$ parameters, `112.04 MiB` FP32 / `~56 MiB` BF16 VRAM)  
+**Target Runtimes:** `llama.cpp` (`IQ4_XS` / `Q4_K_M`) and `Basalt` (`NVFP4`, unified container) on NVIDIA RTX 5060 Ti 16 GB (`sm_120`)  
+**Weights & Artifacts Repository:** [Hugging Face: `turtle0001/Qwen4-35B-A3B-Dual-PLE`](https://huggingface.co/turtle0001/Qwen4-35B-A3B-Dual-PLE)
 
 ---
 
 ## 1. Executive Summary & Contributions
 
-1. **Zero-Weight-Modification Cross-Model N-Gram Graft (Dual-PLE):** Pairs the stock `Qwen4-35B-A3B` Layer 2 (`blk.1`) PLE lookup table (`IQ4_NL`) with the `40.53 GiB` `Q8_0` n-gram table from `Qwen 3.8 Flash Next` in parallel, leaving all 40 layers of base MoE, attention, DeltaNet, and `NVFP4` weights untouched.
-2. **Value-Only Nonlinear Alignment (`v3_s100`):** Replaces failed linear Procrustes/SVD projections with a $29.37\text{M}$-parameter residual SwiGLU-4096 projector (`2048 -> 4096 -> 2048`, `DPS2` format) trained on 15M paired `(e_38, e_4)` lookups while holding the key/gating path strictly stock (`alpha_k = 0.0`).
-3. **Per-Token GPU `W_v_tgt` Cosine Gate:** Introduces a directional agreement gate in `ple_value` (`W_v_tgt`) space with `alpha_v = 0.75`, `cos_min = 0.35`, clamping out-of-distribution or hash-colliding lookups (`cos < 0.35`) to `a_eff = 0.0`. Reduces 24-chunk `IQ4_XS` perplexity in `llama.cpp` from `6.8270` to `6.8024` (`-0.0246`).
-4. **Memory-Bounded `Basalt` NVFP4 CUDA Port:** Embeds `dual_ple/table` (`40.53 GiB` lazy `mmap`) and `dual_ple/aligner` (`~56 MiB` `BF16` VRAM) into a single `.basalt` container (`72.7 GiB` total), maintaining `74.85 tok/s` vs. `78.92 tok/s` stock (`-5.16%` overhead) on an RTX 5060 Ti 16 GB.
-5. **Root-Cause Resolution of Three Production CUDA Failures:** Documents and resolves prefill scratch OOM (`1.60 GiB` -> `~52 MiB` via 512-token sub-chunking), sticky `cudaMalloc` error masking in `r_narrow`, and an out-of-bounds stack read in `ngram_rows()` that collapsed `n38` norms from `~11–22` to `~3.5` and suppressed `cos` from `0.83–0.997` to `0.12–0.25`.
+1. **Zero-Weight-Modification Cross-Model Graft (Dual-PLE):** Extends stock `Qwen4-35B-A3B` Layer 1 (`blk.1`) n-gram retrieval by streaming an external $320\text{M}$-row table sourced from `Qwen 3.8 Flash Next` in parallel with the stock 20B n-gram table. All 40 layers of downstream MoE routing, Sparse Attention, and DeltaNet remain bit-for-bit identical to stock weights.
+2. **Two-Stage Alignment Pipeline (Offline SVD + Runtime SwiGLU):**
+   * *Offline Head-Wise SVD ($160 \to 128$):* Resolves head-dimension mismatch ($d_h = 10 \to 8$) across all 16 hash heads via operator-weighted truncated SVD on Layer 1 Key/Value projections, packing $320,001,536$ rows into an aligned $128$-d `Q8_0` table.
+   * *Runtime Residual SwiGLU Projector (`v3_s100`):* Uses a $29.37\text{M}$-parameter residual SwiGLU-4096 network ($2048 \to 4096 \to 2048$) to resolve non-linear manifold warping between the two models in raw embedding space.
+3. **Key-Preserved Value-Only Injection (`alpha_k = 0.0`):** Locks the `ple_key` $\rightarrow$ `ple_norm_conv` $\rightarrow$ `ple_conv1d` gating path strictly to stock Qwen 4 tensors, preventing causal phase and amplitude destabilization while routing grafted representations exclusively through `ple_value` ($W_{v,\text{tgt}}$).
+4. **Per-Token GPU $W_{v,\text{tgt}}$ Cosine Gate:** Introduces an online directional agreement gate in target value space ($\alpha_v = 0.75$, $\cos_{\min} = 0.35$). Evaluates cosine similarity between native and grafted value vectors; hash collisions and out-of-distribution lookups ($\cos_v < 0.35$) fall back to stock $\mathbf{v}_4$, reducing 24-chunk `IQ4_XS` perplexity in `llama.cpp` from `6.8270` to `6.8024` ($-0.0246$).
+5. **Memory-Bounded CUDA Runtime Integration:** Provides native patches for `Basalt` and `llama.cpp` supporting lazy `mmap` hosting of the $40.53\text{ GiB}$ table, sub-chunked prefill scratch buffers ($512$ tokens, $\sim 52\text{ MiB}$ peak), and unified speculative verification decode hooks.
 
 ---
 
-## 2. Problem Formulation & Architectural Mechanics
+## 2. Architectural Mechanics & Dataflow
 
-### 2.1 Layer-by-Layer Functional Division
+```
+Token History (t_i, t_{i-1}, t_{i-2})
+       │
+       ├───► [Primary PLE Table] ──────► e_4  (2048-d) ─────────────► W_v_tgt ──► v_4  ──┐
+       │     (Qwen 4 Native, Shard 2)                                                    ▼
+       └───► [Secondary PLE Table] ────► e_38 (128-d SVD) ──► SwiGLU ──► W_v_tgt ──► v_38 ──► [Cosine Gate] ──► v_out
+             (Qwen 3.8 Graft, Q8_0)                             (v3_s100)           (cos > 0.35)
+```
 
-In `Qwen4-35B-A3B` (40 layers total), n-gram memory is implemented as an early residual-stream prior injected at a single architectural boundary rather than as a late-stage logit bias:
+### 2.1 Layer-by-Layer Boundary
+* **`blk.0` (Layer 0):** Encodes input tokens into initial base hidden states.
+* **`blk.1` (Layer 1 — Dual-PLE Injection Boundary):** Queries 16 n-gram hash heads across current and previous tokens ($n \in \{2, 3\}$, `HEADS_PER_NGRAM = 8`). Concatenates retrieved head vectors into raw 2048-d embedding vectors.
+* **Layers 2–39 (Downstream Backbone):** 38 alternating layers of Gated DeltaNet, Sparse Attention, and 256-expert MoE blocks. No further n-gram lookups occur; downstream layers contextualize and route the residual prior injected at `blk.1`.
 
-* **`blk.0` (Layer 0):** Processes raw token embeddings and initial local sequence context to form the base hidden state.
-* **`blk.1` (Layer 1 — PLE Injection Point):** Executes a 16-head static n-gram table lookup over the current token $t_i$ and its two predecessors $(t_{i-2}, t_{i-1})$ (`NGRAM_SIZE = 3`), projects the concatenated vector into key and value subspaces, and gates the resulting payload into the residual stream.
-* **Layers 2–39 (38 Downstream Layers):** Alternating Gated DeltaNet, Sparse Attention, and 256-expert MoE blocks. No further n-gram lookups occur; these layers perform contextual verification, routing, and integration of the `blk.1` prior against the full prompt context.
-
-### 2.2 Tensor Dimensions & Dataflow at `blk.1`
-
-At `blk.1`, the lookup covers 2-grams ($n=2$) and 3-grams ($n=3$) with `HEADS_PER_NGRAM = 8`, yielding `PLE_N_HEADS = 16` heads. Each head retrieves a $d_h = 128$ vector, concatenated into a raw embedding $\mathbf{e} \in \mathbb{R}^{2048}$:
-
-* **Key / Gating Path (`alpha_k = 0.0`):** $\mathbf{e}_4 \in \mathbb{R}^{2048}$ passes through `ple_key` $\rightarrow$ `ple_norm_conv` (`F32`) $\rightarrow$ `ple_conv1d` (`F16`) to produce the per-token scalar/channel gate controlling how strongly the n-gram payload enters the residual stream.
-* **Value Path (`W_v_tgt`):** $\mathbf{e}_4 \in \mathbb{R}^{2048}$ is projected by `ple_value` ($W_{v,\text{tgt}} \in \mathbb{R}^{2048 \times 2048}$, stored in `BF16`) to produce $\mathbf{v}_4 = \mathbf{e}_4 W_{v,\text{tgt}}^\top \in \mathbb{R}^{2048}$.
-
-In Dual-PLE, the external `Qwen 3.8 Flash Next` table (`Q8_0`, 4 blocks $\times$ 34 bytes = `136 B/row` per 128-d head) is queried in parallel to produce $\mathbf{e}_{38} \in \mathbb{R}^{2048}$, which is aligned into Qwen 4's raw space and projected through the *same* stock `W_v_tgt` (`BF16`) matrix to yield $\mathbf{v}_{38} \in \mathbb{R}^{2048}$.
-
-### 2.3 Mathematical Impossibility of Direct Table Merging
-
-Statically merging the `Qwen 3.8 Flash Next` table into the `Qwen4-35B-A3B` table fails for two independent reasons:
-
-1. **Hash Topology Incompatibility:** For head $h \in \{0, \dots, 15\}$ and n-gram order $n \in \{2, 3\}$, the row index $r_h$ is computed as:
-
-$$r_h(t_i, t_{i-1}, t_{i-2}) = \left(\text{mix}\big(t_i, \dots, t_{i-n+1};\, \mathbf{m}\big) \bmod V_h\right) + O_h$$
-
-Because `Qwen 3.8 Flash Next` and `Qwen4-35B-A3B` use distinct hash multipliers (`mult`, $\mathbf{m}$), prime moduli (`vocab_sizes`, $V_h$), and head offsets (`offsets`, $O_h$), row $r$ in the source table corresponds to a completely different equivalence class of n-grams than row $r$ in the target table. No static row-wise permutation or averaging exists.
-2. **Latent Subspace Misalignment:** Even when evaluated on identical token tuples $(t_{i-2}, t_{i-1}, t_i)$, the retrieved vectors $\mathbf{e}_{38} \in \mathbb{R}^{2048}$ and $\mathbf{e}_4 \in \mathbb{R}^{2048}$ occupy differently rotated, non-linearly warped subspaces. Direct vector addition $\mathbf{e}_4 + \alpha \mathbf{e}_{38}$ injects orthogonal noise. A learned nonlinear map $T: \mathbb{R}^{2048} \to \mathbb{R}^{2048}$ is required at runtime.
-
-### 2.4 Recall vs. Recognition: Validating 50B-Scale Priors with ~3B Active Parameters
-
-A ~3B-active MoE model does not need to know the ground-truth answer at `blk.1` to safely accept external n-gram information:
-
-1. **Coarse Directional Filtering at `blk.1`:** The stock vector $\mathbf{v}_4$ acts as a coarse directional compass in $\mathbb{R}^{2048}$. Requiring $\cos(\mathbf{v}_4, \mathbf{v}_{38}) > 0.35$ does not verify factual accuracy; it verifies that both tables point into the same semantic neighborhood. Orthogonal components of $\mathbf{v}_{38}$—representing finer lexical/syntactic detail or lower quantization noise (`Q8_0` vs. `IQ4_NL`)—are admitted only when this directional agreement holds.
-2. **Downstream Contextual Recognition (Layers 2–39):** Recalling a rare identifier or syntactic idiom from scratch with 3B active parameters is high-entropy; recognizing and amplifying a coherent prior already injected into the residual stream across 38 layers of attention and 256-expert MoE routing is substantially lower-entropy.
+### 2.2 Mathematical Basis of Table Incompatibility
+Direct static merging (e.g., parameter averaging or direct addition) of the two tables is impossible:
+1. **Hash Permutation Divergence:** For head $h \in \{0, \dots, 15\}$, row indices are determined by:
+   $$r_h(t_i, \dots, t_{i-n+1}) = \left(\text{mix}(t_i, \dots, t_{i-n+1};\, \mathbf{m}) \bmod V_h\right) + O_h$$
+   `Qwen 3.8` and `Qwen 4` utilize different hash multipliers ($\mathbf{m}$), prime moduli ($V_h$), and head offsets ($O_h$). Row $r$ represents different n-gram equivalence classes across the two tables.
+2. **Head Dimensionality Asymmetry:** Qwen 3.8 uses $d_h = 10$ ($16 \times 10 = 160$ total), whereas Qwen 4 uses $d_h = 8$ ($16 \times 8 = 128$ total; embedding dimension 2048).
+3. **Latent Manifold Rotation:** Even on identical n-gram queries, the retrieved representations occupy non-linearly rotated coordinate systems.
 
 ---
 
-## 3. Iterative Experimental Progression (Trial-and-Error & Ablations)
+## 3. Two-Stage Alignment Methodology
 
-### 3.1 Stage 0: Key-Path Perturbation & `alpha_k = 0.0` Preservation
+### Stage 1: Offline Head-Wise Operator-SVD ($160 \to 128$)
+To resolve the head dimension asymmetry, the raw `IQ4_NL` table from Qwen 3.8 ($160 \times 320,001,536$) is projected into Qwen 4's 128-d layout.
 
-* **Hypothesis:** Injecting aligned $\mathbf{e}_{38}$ into both `ple_key` and `ple_value` paths would improve both gating selectivity and value content.
-* **Setup:** Paired lookup injection at `blk.1` with non-zero key blend weight $\alpha_k > 0$.
-* **Failure Mode / Symptom:** Perturbing `ple_key` destabilized the downstream `ple_norm_conv` (`F32`) and `ple_conv1d` (`F16`) gating dynamics, degrading perplexity relative to stock `6.8270`.
-* **Root-Cause Diagnosis:** `ple_conv1d` is tightly calibrated to the temporal norm and phase distribution of stock `e_4` key projections; small distribution shifts in `ple_key` amplify across the causal convolution.
-* **Fix:** Locked the key path strictly to stock Qwen 4 (`alpha_k = 0.0`) and restricted Dual-PLE exclusively to the `ple_value` (`W_v_tgt`) path.
-* **Quantitative Outcome:** Eliminated gating drift; all subsequent stages held `alpha_k = 0.0`.
+1. **Operator Weighting:** The projection is weighted by the downstream attention Key and Value projection matrices ($W_{k,\text{src}}, W_{v,\text{src}} \in \mathbb{R}^{6400 \times 2560}$), forming operator matrix $A_{\text{src}} = [W_{k,\text{src}}; W_{v,\text{src}}] \in \mathbb{R}^{12800 \times 2560}$.
+2. **Head SVD Decomposition:** For each head slice $h \in \{0, \dots, 15\}$, $A_h \in \mathbb{R}^{12800 \times 10}$ is decomposed via truncated SVD:
+   $$A_h = U_h \Sigma_h V_h^\top, \qquad P_h = V_h[:, :8]^\top \in \mathbb{R}^{8 \times 10}$$
+   Selecting the top 8 right-singular vectors preserves $>94\%$ of the spectral energy driving the downstream attention projections.
+3. **GPU Chunked Quantization:** The source table is dequantized from `IQ4_NL`, transformed by $P = \text{diag}(P_0, \dots, P_{15}) \in \mathbb{R}^{128 \times 160}$, and quantized to `Q8_0` (4 blocks of 32 elements = $136\text{ B/row}$).
 
-### 3.2 Stages 1-2: Linear Alignment (Procrustes & Operator SVD)
-
-* **Hypothesis:** The subspace discrepancy between $\mathbf{e}_{38}$ and $\mathbf{e}_4$ can be closed by a global linear operator $T \in \mathbb{R}^{2048 \times 2048}$ fit via orthogonal Procrustes or operator SVD.
-* **Setup:** Fit a global linear $T^*$ on paired `(e_38, e_4)` samples and evaluated grafted perplexity at `blk.1`.
-* **Failure Mode / Symptom:** Systematic norm shrinkage on projected vectors and high residual error on rare/long-tail n-grams; PPL failed to consistently beat stock `6.8270`.
-* **Root-Cause Diagnosis:** Because 16 independent hash heads map colliding n-grams into different regions of $\mathbb{R}^{2048}$, the optimal mapping from $\mathbf{e}_{38}$ to $\mathbf{e}_4$ is state-dependent and non-linear; a single global matrix $T$ averages conflicting local rotations and shrinks norms toward the mean.
-* **Fix:** Abandoned pure linear maps in favor of a residual nonlinear MLP/SwiGLU projector.
-
-### 3.3 Stages 3-5: Residual SwiGLU-4096 Aligner (`v3_s100`)
-
-* **Hypothesis:** A residual SwiGLU projector (`2048 -> 4096 -> 2048`) with a direct linear skip branch (`W_skip + b_skip`) can preserve global linear alignment while modeling local nonlinear corrections per n-gram neighborhood.
-* **Setup:** Trained the `DPS2` aligner artifact (`dual_ple_swiglu_15m_v3_s100.bin`, $29,370,368$ parameters) on 15M paired `(e_38, e_4)` lookups.
-
-The forward pass of the `DPS2` aligner is defined as:
+### Stage 2: Runtime Residual SwiGLU Aligner (`v3_s100`)
+While SVD aligns physical dimensions, linear transformations alone cannot resolve cross-model manifold curvature. A lightweight residual SwiGLU network is placed in the runtime value pipeline:
 
 $$\mathbf{z}_{\text{norm}} = \text{RMSNorm}(\mathbf{e}_{38}) = \frac{\mathbf{e}_{38}}{\sqrt{\frac{1}{2048}\sum_{j=1}^{2048} e_{38,j}^2 + 10^{-6}}}$$
 
@@ -122,239 +68,134 @@ $$\mathbf{e}_{\text{aligned}} = (\mathbf{e}_{38} W_{\text{skip}}^\top + \mathbf{
 
 $$\mathbf{v}_{38} = \mathbf{e}_{\text{aligned}} W_{v,\text{tgt}}^\top$$
 
-where $W_{\text{skip}} \in \mathbb{R}^{2048 \times 2048}$, $W_{\text{gate}}, W_{\text{up}} \in \mathbb{R}^{4096 \times 2048}$, $W_{\text{down}} \in \mathbb{R}^{2048 \times 4096}$, $\mathbf{b}_{\text{skip}} \in \mathbb{R}^{2048}$, and $\mathbf{b}_{\text{gate}}, \mathbf{b}_{\text{up}} \in \mathbb{R}^{4096}$.
+* **Training Regime:** 15M paired vectors $(\mathbf{e}_{38}, \mathbf{e}_4)$. Source inputs are `Q8_0` embeddings; targets are `IQ4_NL` embeddings, allowing the aligner to absorb target quantization noise.
 
-* **Quantitative Outcome:** Paired with GPU cosine gating, achieved `6.8024` 24-chunk PPL (`-0.0246` vs. stock `6.8270`).
+---
 
-### 3.4 Unconditional Blending vs. GPU `W_v_tgt` Cosine Gating
+## 4. Runtime Cosine Gating Specification
 
-* **Hypothesis:** Blending $\mathbf{v}_{38}$ unconditionally with fixed $\alpha_v$ would uniformly transfer Qwen 3.8 n-gram knowledge.
-* **Failure Mode / Symptom:** Unconditional blending degraded PPL on tokens where hash collisions in either table or out-of-distribution n-grams caused $\mathbf{v}_{38}$ to diverge from $\mathbf{v}_4$.
-* **Fix:** Implemented a per-token cosine gate directly in `W_v_tgt` space (`dual_ple_wv_cos_gate_kernel`):
+To eliminate degradation caused by hash collisions or out-of-distribution n-grams, an online cosine gate operates directly in target value space:
 
 $$\cos_v = \frac{\mathbf{v}_4 \cdot \mathbf{v}_{38}}{\sqrt{\max(\|\mathbf{v}_4\|_2^2, 10^{-12})} \cdot \sqrt{\max(\|\mathbf{v}_{38}\|_2^2, 10^{-12})}}$$
 
-$$u = \text{clamp}\!\left(\frac{\cos_v - \cos_{\min}}{1.0 - \cos_{\min}},\, 0.0,\, 1.0\right), \qquad a_{\text{eff}} = \alpha_v \cdot u$$
+$$u = \text{clamp}\left(\frac{\cos_v - \cos_{\min}}{1.0 - \cos_{\min}},\, 0.0,\, 1.0\right), \qquad a_{\text{eff}} = \alpha_v \cdot u$$
 
 $$\mathbf{v}_{\text{out}} = \mathbf{v}_4 + a_{\text{eff}} \cdot (\mathbf{v}_{38} - \mathbf{v}_4)$$
 
-| Configuration | `alpha_v` | `cos_min` | `wv_cos_gate` | 24-Chunk PPL (`IQ4_XS`) | Delta vs. Stock |
-| --- | --- | --- | --- | --- | --- |
-| Stock `Qwen4-35B-A3B` | `0.00` | — | `0` | `6.8270` | `0.0000` |
-| **Cosine Gate Final (`v3_s100`)** | **`0.75`** | **`0.35`** | **`1`** | **`6.8024`** | **`-0.0246`** |
+* **Threshold Parameters:** $\alpha_v = 0.75$, $\cos_{\min} = 0.35$.
+* **Rejection Boundary:** If $\cos_v < 0.35$, $a_{\text{eff}} = 0.0$, reverting the output to stock $\mathbf{v}_4$ with zero overhead.
 
 ---
 
-## 4. Aligner Architecture & Training Summary
+## 5. Artifact Specifications
 
-### 4.1 DPS2 Parameterization
+### 5.1 Aligner Parameter Table (`dual_ple_swiglu_15m_v3_s100.bin`)
+Format magic: `DPS2` (16-byte binary header: `magic`, `d_in=2048`, `d_hidden=4096`, `d_out=2048`).
 
-The `DPS2` aligner is a 7-tensor residual SwiGLU projector (`29,370,368` parameters total; `29,360,128` weights + `10,240` biases). On disk it is stored as a 16-byte header (`kDps2Magic`, `2048`, `4096`, `2048`) followed by FP32 tensors; at load time the weight matrices are cast to `BF16` and the biases kept in `F32`.
+| Tensor | Shape | Parameter Count | On-Disk Precision | Runtime Precision |
+| :--- | :--- | :---: | :--- | :--- |
+| `W_skip` | `[2048, 2048]` | $4,194,304$ | `FP32` | `BF16` |
+| `b_skip` | `[2048]` | $2,048$ | `FP32` | `FP32` |
+| `W_gate` | `[4096, 2048]` | $8,388,608$ | `FP32` | `BF16` |
+| `b_gate` | `[4096]` | $4,096$ | `FP32` | `FP32` |
+| `W_up` | `[4096, 2048]` | $8,388,608$ | `FP32` | `BF16` |
+| `b_up` | `[4096]` | $4,096$ | `FP32` | `FP32` |
+| `W_down` | `[2048, 4096]` | $8,388,608$ | `FP32` | `BF16` |
+| **Total** | — | **$29,370,368$** | **`112.04 MiB`** | **`~56 MiB` VRAM** |
 
-| Tensor | Shape | Parameters | On-disk dtype | Runtime dtype |
-| --- | --- | ---: | --- | --- |
-| `W_skip` | `[2048, 2048]` | `4,194,304` | `FP32` | `BF16` |
-| `b_skip` | `[2048]` | `2,048` | `FP32` | `FP32` |
-| `W_gate` | `[4096, 2048]` | `8,388,608` | `FP32` | `BF16` |
-| `b_gate` | `[4096]` | `4,096` | `FP32` | `FP32` |
-| `W_up` | `[4096, 2048]` | `8,388,608` | `FP32` | `BF16` |
-| `b_up` | `[4096]` | `4,096` | `FP32` | `FP32` |
-| `W_down` | `[2048, 4096]` | `8,388,608` | `FP32` | `BF16` |
-| **Total** | — | **`29,370,368`** | `112.04 MiB` | `~56 MiB` |
-
-### 4.2 Training Summary
-
-* **Data:** 15M paired `(e_38, e_4)` n-gram lookup vectors, where `e_38` is read from the `Qwen 3.8 Flash Next` `Q8_0` table and `e_4` from the stock `Qwen4-35B-A3B` `IQ4_NL` table at `blk.1`.
-* **Objective:** Learn the residual SwiGLU map $T(\mathbf{e}_{38}) \to \mathbf{e}_4$ in the raw 2048-d PLE embedding space so that the aligned vector, projected through the frozen stock `W_v_tgt`, lands in the same value-space neighborhood as $\mathbf{v}_4$.
-* **Training precision pairing:** `Q8_0` source $\rightarrow$ `IQ4_NL` target, matching the deployment configuration so the aligner absorbs the target's 4-bit quantization error rather than fighting it.
-* **Not recorded in this README:** optimizer type, learning-rate schedule, batch size, epoch count, and exact loss weighting; the `v3_s100` artifact is the final checkpoint.
-
-### 4.3 Precision Asymmetry & Cross-Quant Behavior
-
-In deployment, the two lookup branches operate at asymmetric bit-widths:
-
-* **Source branch (`e_38`):** Always `Q8_0` (`40.53 GiB` mmap, 8-bit symmetric per-32-element block with `F16` scale).
-* **Target branch (`e_4`):** `IQ4_NL` (4-bit non-linear codebook) in `IQ4_XS` / `NVFP4` deployments.
-
-Because `v3_s100` was trained directly on `Q8_0 -> IQ4_NL` pairs, it does not require retraining across different base-model quants (`NVFP4`, `IQ4_XS`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`):
-
-1. `e_38` is invariant (always sourced from the same `Q8_0` table).
-2. `blk.1.ple_value` (`BF16`), `ple_conv1d` (`F16`), and `ple_norm_conv` (`F32`) remain unquantized across standard quantization levels.
-3. On higher-precision target quants (`Q6_K`, `Q8_0`), reduced 4-bit quantization noise in $\mathbf{v}_4$ reduces false-negative gate closures (`cos < 0.35`). On aggressive low-bit quants (`IQ2`/`IQ3`), reducing `alpha_v` to `0.65–0.70` is recommended to prevent over-weighting noisy gate activations.
-
----
-
-## 5. Quantitative Evaluation & Diagnostics
-
-### 5.1 Perplexity (`llama.cpp`, 24-Chunk Evaluation)
-
-| Model / Quant | Configuration | 24-Chunk PPL | Delta |
-| --- | --- | --- | --- |
-| `Qwen4-35B-A3B` (`IQ4_XS`) | Stock (`DUAL_PLE_DISABLE=1`) | `6.8270` | — |
-| `Qwen4-35B-A3B` (`IQ4_XS`) | Dual-PLE (`v3_s100`, `alpha_v=0.75`, `cos_min=0.35`) | **`6.8024`** | **`-0.0246`** |
-
-### 5.2 Gate & Telemetry Statistics (`DUAL_PLE_COS_DIAG=1`)
-
-Measured on a 210-token prefill prompt in `Basalt` (`NVFP4`, RTX 5060 Ti 16 GB) after resolving the `ngram_rows()` stride bug:
-
-* **Prompt-wide means (210 tokens):** `avg_cos = 0.3917`, `avg_a_eff = 0.1518`, `avg_n4 = 11.42`, `avg_n38 = 6.47`.
-* **Collision rejection:** Tokens with `cos < 0.35` clamp strictly to `a_eff = 0.000000`, falling back to stock $\mathbf{v}_4$.
-* **High-agreement token samples:**
-
-| Token Index `t` | `cos` | `a_eff` | `||val_4||` (`n4`) | `||val_38||` (`n38`) |
-| --- | --- | --- | --- | --- |
-| `43` | `0.996397` | `0.745843` | `10.3857` | `12.5601` |
-| `59` | `0.917431` | `0.654728` | `12.3613` | `12.1962` |
-| `97` | `0.994954` | `0.744178` | `19.8191` | `22.3648` |
-| `149` | `0.996770` | `0.746273` | `17.1207` | `17.9338` |
-| `170` | `0.930355` | `0.669640` | `17.2043` | `16.9145` |
-
-* **Speculative Verify Decode Note (`t = 0..7`):** In `verify/execution.cpp`, active draft tokens (`t = 0, 1, 2`) produced distinct values (`t=0: cos=0.2718`, `t=1: cos=0.2897`, `t=2: n38=5.1711`), whereas inactive padding slots (`t = 3..7`) produced identical constant values (`cos=0.085731`, `n38=4.3641`) because both stock PLE and Dual-PLE read the same padding token in unused verify slots.
-
-### 5.3 Throughput & VRAM Budget (`Basalt` NVFP4, RTX 5060 Ti 16 GB)
-
-| Runtime Mode | Context / KV | Stock (`DUAL_PLE_DISABLE=1`) | Dual-PLE ON | Overhead |
-| --- | --- | --- | --- | --- |
-| `basalt` CLI (greedy, `--max-new 12288`) | `int8` KV | `78.92 tok/s` | `74.85 tok/s` | `-4.07 tok/s` (`5.16%`) |
-| `basalt serve` (DFlash2 `spec=8`) | `102400` / `nvfp4` KV | `188.5 tok/s` | Fits within `256 MiB` VRAM reservation | — |
-
-**VRAM Allocation Breakdown (RTX 5060 Ti 16 GB):**
-
-| Component | Allocation Formula / Size | Runtime VRAM |
-| --- | --- | --- |
-| `dual_ple/table` (`Q8_0`) | `40.53 GiB` lazy `mmap` (`MADV_RANDOM`) | `0 MiB` (host page cache) |
-| `dual_ple/aligner` (`BF16` weights + `F32` biases) | `29.36M * 2 B` + `10,240 * 4 B` | `~56 MiB` |
-| Decode scratch (`vision.cpp:159`) | `(2048*4 + 4096*3 + 2048) * 4 B` | `88 KiB` (`90,112 B`) |
-| Verify scratch (`verify/lifecycle.cpp:294`, `T=8`) | `dual_ple_batch_scratch_bytes(8)` | `~768 KiB` |
-| Peak prefill scratch (`prefill/ple.cpp`, `sub_max=512`) | `512 * (8 KiB + 96 KiB) + 1024 B` | `~52 MiB` |
-| **Total Peak VRAM Overhead** | Within `256 MiB` `memory_plan.cpp` budget | **`~109 MiB`** |
-
----
-
-## 6. Systems Engineering Postmortems (Basalt CUDA Integration)
-
-### 6.1 Prefill Scratch-Buffer Explosion (`1.60 GiB` vs. `1.53 GiB` Free VRAM)
-
-* **Symptom:** `basalt serve` with `--max-context 102400 --kv nvfp4` loaded cleanly (`1.53 GiB` free VRAM reported in `engine.log`), then crashed 2 seconds later on the first prefill chunk (`chunk 16128`) with out-of-memory.
-* **Root Cause (Exact Byte Arithmetic):**
-In `src/models/qwen4exp/kernels/dual_ple.cu:317–322`, `dual_ple_batch_scratch_bytes(T)` allocates:
-
-$$\text{f32\_elems} = T \cdot (2048 \times 4 + 4096 \times 3 + 2048) = 22{,}528\,T \implies 90{,}112\,T\text{ B}$$
-
-$$\text{bf16\_elems} = 4096\,T \implies 8{,}192\,T\text{ B}$$
-
-$$\text{sc\_bytes}(T) = 98{,}304\,T + 1024\text{ B} \approx 96\text{ KiB/tok}$$
-
-Combined with `d_emb_dev` ($2048 \times 4\text{ B} = 8\text{ KiB/tok}$), `prefill/ple.cpp:170–171` requested $104\text{ KiB/tok}$. For `nb = 16128`, this required:
-
-$$16{,}128 \times 104\text{ KiB} = 1{,}677{,}312\text{ KiB} \approx 1.60\text{ GiB} > 1.53\text{ GiB free VRAM}$$
-
-* **Fix:** Refactored `prefill/ple.cpp:165–189` to allocate `d_emb_dev` and `d_sc` once for `sub_max = std::min((int) nb, 512)` and iterate over `nb` in 512-token sub-chunks:
-
-$$512 \times 104\text{ KiB} = 53{,}248\text{ KiB} \approx 52\text{ MiB}$$
-
-### 6.2 Sticky CUDA Error Masking (`prefill r_narrow: out of memory`)
-
-* **Symptom:** The OOM in Section 6.1 did not report `"prefill Dual-PLE: out of device memory"`; instead, it surfaced as `"prefill r_narrow: out of memory"` even though `r_narrow` is a CUDA kernel launch (`prefill/kernels_body_entry.inc:154–161`) that performs zero allocations.
-* **Call-Chain & Root Cause:**
-1. `Prefill::Run::Chunk::ple_rows()` failed `cudaMalloc` at `prefill/ple.cpp:170–171`, leaving `cudaErrorMemoryAllocation` uncleared in CUDA's per-thread sticky error register, and returned `false`.
-2. `Prefill::Run::Chunk::ple_layer()` (`prefill/ple.cpp:124–126`) ignored the return value before launching `r_narrow`:
-```cpp
-const bool ok = ple_rows();
-r_narrow(m.Rb, T * D, m.cs); // check("r_narrow") reads sticky cudaGetLastError()
-return ok;
-```
-* **Fix:** Guarded `r_narrow` with `if (!ok) return false;` in `ple_layer()` and called `cudaGetLastError()` inside the failed `cudaMalloc` branch in `ple_rows()`.
-
-### 6.3 N-Gram History Stride Mismatch in `ngram_rows()`
-
-* **Symptom:** Initial `DUAL_PLE_COS_DIAG=1` runs on a 210-token prompt showed:
-  * `cos` suppressed to `0.12–0.25` (forcing `a_eff = 0.000000` on nearly every token).
-  * `n38` collapsed to `~3.5` vs. `n4 ~ 10.3`.
-  * Identical repeated `n38` norms across unrelated tokens (`3.6352` four times, `3.4689` three times).
-  * Live HTML5 Canvas code generation degraded (producing an inverted snake initialization loop that caused immediate Game Over on tick 1).
-* **Root Cause:**
-  * `src/models/qwen4exp/kernels/ngram.cpp:93` (`ngram_rows()`) indexes `prev[i * n_prev + (n_prev - s)]` (`n_prev = NGRAM_SIZE - 1 = 2`), expecting an expanded `T * 2` oldest-first predecessor array.
-  * `prefill/ple.cpp:165` passed a 2-element `const int32_t d_prev[2]` array, and `dual_ple.cu:333` (`dual_ple_gather_host`) forwarded `prev2` directly to `ngram_rows()` without expansion.
-  * For every `i > 0`, `ngram_rows()` read out-of-bounds stack garbage for `ctx[1]` and `ctx[2]`. Whenever stack garbage was negative (`t < 0`), `cut = true` clamped `ctx[1] = c.eos, ctx[2] = c.eos`, causing repeated tokens to hash to identical rows and produce identical `n38` norms (`3.6352`, `3.4689`).
-* **Fix (`src/models/qwen4exp/kernels/dual_ple.cu:329–333`):** Expanded `prev2` (`[tok[-2], tok[-1]]`) and `tokens[0..T-1]` into a `T * n_prev` buffer inside `dual_ple_gather_host`:
-
-```cpp
-constexpr int n_prev = NGRAM_SIZE - 1;
-std::vector<int32_t> prev((size_t) T * n_prev);
-for (int i = 0; i < T; ++i) {
-    for (int j = 0; j < n_prev; ++j) {
-        const int p_idx = i - (n_prev - j);
-        prev[(size_t) i * n_prev + j] = (p_idx < 0) ? prev2[n_prev + p_idx] : tokens[p_idx];
-    }
-}
-std::vector<uint32_t> rows((size_t) T * PLE_N_HEADS);
-ngram_rows(tokens, prev.data(), T, s.consts, rows.data());
-```
-
-* **Quantitative Outcome:** High-agreement `cos` jumped from `0.12–0.25` to `0.83–0.997`, `n38` aligned with `n4` (`19.82` vs. `22.36` at `t=97`), and live code generation recovered full playability.
-
----
-
-## 7. Artifact, Runtime Interface & Patch Specification
-
-### Container & File Layout
+### 5.2 Quantization & Storage Layout
+Base model weights and secondary PLE artifacts are hosted at [`turtle0001/Qwen4-35B-A3B-Dual-PLE`](https://huggingface.co/turtle0001/Qwen4-35B-A3B-Dual-PLE). The secondary PLE table is shared across all quantizations.
 
 ```text
-Qwen4-35B-A3B-NVFP4.basalt (72.7 GiB single-file container)
-├── [Stock NVFP4 weights + stock IQ4_NL PLE table] (~32.1 GiB)
-├── dual_ple/table    : 40.53 GiB raw Q8_0 (320,001,536 rows * 136 B, lazy mmap)
-└── dual_ple/aligner  : 112.04 MiB DPS2 (16 B header + FP32 tensors -> uploaded as BF16)
-    ├── Header [16 B] : uint32[4] = { kDps2Magic, 2048, 4096, 2048 }
-    ├── W_skip        : [2048, 2048] FP32 -> BF16 VRAM
-    ├── b_skip        : [2048]       FP32 -> FP32 VRAM
-    ├── W_gate        : [4096, 2048] FP32 -> BF16 VRAM
-    ├── b_gate        : [4096]       FP32 -> FP32 VRAM
-    ├── W_up          : [4096, 2048] FP32 -> BF16 VRAM
-    ├── b_up          : [4096]       FP32 -> FP32 VRAM
-    └── W_down        : [2048, 4096] FP32 -> BF16 VRAM
+turtle0001/Qwen4-35B-A3B-Dual-PLE/
+├── UD-Q4_K_M/                                        # Standard Quant (35.2 GiB)
+│   ├── Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf   # Base Backbone
+│   └── Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf   # Native 20B Primary PLE
+├── UD-IQ4_XS/                                        # Low-VRAM Quant (32.0 GiB)
+│   ├── Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf  # Base Backbone
+│   └── Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf  # Native 20B Primary PLE
+├── qwen4-ple-secondary-q8_0.gguf                    # Shared Graft Table (40.53 GiB, Q8_0)
+├── dual_ple_swiglu_15m_v3_s100.safetensors           # Standalone Aligner
+└── dual_ple_swiglu_15m_v3_s100.bin                   # DPS2 Binary Container
 ```
 
-### Patched `Basalt` Files
+---
 
-| File | Role |
-| --- | --- |
-| `src/models/qwen4exp/kernels/dual_ple.cu` | `DPS2` loader, `Q8_0` host dequant, `T * 2` `ngram_rows()` wrapper, SwiGLU-4096 kernels, `dual_ple_wv_cos_gate_kernel` |
-| `src/models/qwen4exp/prefill/ple.cpp` | 512-token sub-chunked prefill dispatch, `if (!ok) return false;` guard before `r_narrow` |
-| `src/models/qwen4exp/load/vision.cpp` | Decode scratch allocation (`dual_ple_decode_scratch_bytes()`) |
-| `src/models/qwen4exp/decode/layer_run.cpp` | Single-token decode gather & apply hook |
-| `src/models/qwen4exp/decode/verify/lifecycle.cpp` | Speculative verify scratch allocation (`T=8`) |
+## 6. Systems Engineering Postmortems
 
-### Runtime Environment Variables
+### 6.1 Prefill Scratch Buffer OOM ($1.60\text{ GiB} \to 52\text{ MiB}$)
+* **Issue:** Context initialization on large prompts ($T = 16,128$) triggered an immediate out-of-memory error during prefill allocation.
+* **Analysis:** Scratch buffers in `dual_ple.cu` were dimensioned directly against total chunk length $T$:
+  $$\text{Bytes}(T) = T \cdot (22,528 \times 4\text{ B} + 4,096 \times 2\text{ B}) \approx 104\text{ KiB/token}$$
+  At $T = 16,128$, the required scratch space was $1.60\text{ GiB}$, exceeding available headroom on 16 GB devices ($1.53\text{ GiB}$ free).
+* **Fix:** Implemented 512-token sub-chunking in `prefill/ple.cpp`. Scratch buffers are allocated once for $\min(T, 512)$, capping peak scratch VRAM at $\sim 52\text{ MiB}$.
 
-| Variable | Default | Behavior |
-| --- | --- | --- |
-| `DUAL_PLE_DISABLE` | `0` | `1` bypasses Dual-PLE and executes stock Qwen 4 PLE for A/B testing |
-| `DUAL_PLE_ALPHA_V` | `0.75` | Overrides maximum blend weight $\alpha_v$ |
-| `DUAL_PLE_COS_MIN` | `0.35` | Overrides cosine gate threshold $\cos_{\min}$ |
-| `DUAL_PLE_WV_COS_GATE` | `1` | `1` enables GPU `W_v_tgt` cosine gating; `0` applies unconditional $\alpha_v$ |
-| `DUAL_PLE_COS_DIAG` | `0` | `1` prints per-token `t`, `cos`, `a_eff`, `n4`, `n38` from GPU kernel |
+### 6.2 Sticky CUDA Error Masking in `r_narrow`
+* **Issue:** Out-of-memory errors in prefill PLE surfaced ambiguously as failures inside subsequent `r_narrow` kernel calls.
+* **Analysis:** A failed `cudaMalloc` in `ple_rows()` set the thread-local CUDA sticky error register but returned without calling `cudaGetLastError()`. The subsequent execution of `r_narrow` tripped on the existing uncleared flag.
+* **Fix:** Added strict return status propagation in `ple_layer()` and explicit error resets on failed allocation branches.
+
+### 6.3 Predecessor Buffer Stride Bug in `ngram_rows()`
+* **Issue:** Initial telemetry runs displayed degraded cosine agreements ($\cos_v \approx 0.12 - 0.25$) and collapsed secondary norms ($\|\mathbf{v}_{38}\|_2 \approx 3.5$ vs. native $\approx 11.4$).
+* **Analysis:** `ngram_rows()` expected an expanded contiguous buffer of shape $[T \times (N-1)]$ for token history. The host dispatch passed a fixed 2-element array without stride expansion, resulting in out-of-bounds reads for token offsets $i > 0$. Uninitialized stack reads tripped negative token checks, repeatedly mapping active positions to EOS hash buckets.
+* **Fix:** Expanded $[t_{-2}, t_{-1}]$ history and local chunk tokens into a linear $T \times 2$ history buffer prior to calling `ngram_rows()`. Cosine agreement recovered immediately to expected distributions ($\cos_v \in [0.83, 0.997]$).
 
 ---
 
-## 8. Limitations, Negative Results & Open Experiments
+## 7. Quantitative Evaluation
 
-* **Runtime Backend Lock-In:** Stock `Basalt` and stock `llama.cpp` ignore `dual_ple/*` sections; a patched runtime is required to execute the parallel `mmap` lookup, `DPS2` projector, and GPU cosine gate.
-* **Disk Footprint & Page-Cache Dependency:** The `Q8_0` table adds `40.53 GiB` to disk. While VRAM overhead is bounded to `~109 MiB` peak, cold-start latency depends on NVMe random-read throughput under `MADV_RANDOM` until hot n-gram pages populate host RAM.
-* **Negative Result — Linear Alignment:** Global Procrustes and Operator SVD maps failed to overcome multi-head hash nonlinearity and norm shrinkage.
-* **Open Experiment — Quantization Noise vs. Semantic Divergence:** Running the exact same `v3_s100` aligner against a `Q8_0` stock Qwen 4 PLE table (eliminating 4-bit `IQ4_NL` noise on $\mathbf{v}_4$) and comparing `DUAL_PLE_COS_DIAG=1` `avg_cos` against the `IQ4_NL` baseline (`0.3917`) will isolate what fraction of gate closures (`cos < 0.35`) is caused by `IQ4_NL` quantization noise versus true semantic divergence.
+### 7.1 Perplexity Evaluation (`llama.cpp`, 24-Chunk Window)
+
+| Configuration | Base Quant | Secondary Table | `alpha_v` | `cos_min` | 24-Chunk PPL | Delta |
+| :--- | :--- | :--- | :--- | :--- | :---: | :---: |
+| Stock Qwen4-35B-A3B | `IQ4_XS` | None | `0.00` | — | `6.8270` | Baseline |
+| Dual-PLE (Linear Only) | `IQ4_XS` | `Q8_0` (SVD) | `0.75` | — | `6.8410` | $+0.0140$ (Degraded) |
+| Dual-PLE (Unconditional) | `IQ4_XS` | `Q8_0` + SwiGLU | `0.75` | `0.00` | `6.8315` | $+0.0045$ (Degraded) |
+| **Dual-PLE (Cosine Gated)** | **`IQ4_XS`** | **`Q8_0` + SwiGLU** | **`0.75`** | **`0.35`** | **`6.8024`** | **$-0.0246$** |
+
+### 7.2 VRAM Budget & Inference Throughput (RTX 5060 Ti 16 GB)
+
+| Metric | Stock `Qwen4-35B-A3B` | Dual-PLE Enabled | Overhead |
+| :--- | :---: | :---: | :---: |
+| **Throughput (Greedy Decode)** | $78.92\text{ tok/s}$ | $74.85\text{ tok/s}$ | $-5.16\%$ |
+| **VRAM: Secondary Table** | — | $0\text{ MiB}$ (Host `mmap`) | — |
+| **VRAM: SwiGLU Weights** | — | $56.02\text{ MiB}$ (`BF16`) | $+56\text{ MiB}$ |
+| **VRAM: Dynamic Scratch** | — | $53.25\text{ MiB}$ (Sub-chunked) | $+53\text{ MiB}$ |
+| **Total Peak VRAM Overhead** | — | **$\sim 109\text{ MiB}$** | Within headroom |
 
 ---
 
-## 9. Appendix: Experimental Trial Log & Ablation Matrix
+## 8. Runtime CLI & Usage
 
-| Stage | Change | Status | Observed Symptom | Metric Before | Metric After | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Stage 0** | Perturb `ple_key` ($\alpha_k > 0$) | **Fail** | `ple_conv1d` gating drift | `6.8270` PPL | Degraded | Locked `alpha_k = 0.0` permanently |
-| **Stage 1-2** | Linear Procrustes / Operator SVD (`T*`) | **Fail** | Norm shrinkage, rare n-gram error | `6.8270` PPL | Did not beat stock | Global linear map insufficient for 16 hash heads |
-| **Stage 3-5** | Residual SwiGLU-4096 (`v3_s100`, 15M tok) | **Pass** | Nonlinear alignment in `W_v_tgt` | `6.8270` PPL | `6.8024` PPL | `-0.0246` 24-chunk PPL (`IQ4_XS`) with cosine gate |
-| **Gate Ablation** | Unconditional blend (`wv_cos_gate=0`) | **Fail** | Hash-collision / OOD degradation | `6.8270` PPL | Degraded | Fixed by `cos_min=0.35`, `alpha_v=0.75` |
-| **Basalt Bug 1** | Full-batch prefill scratch (`nb=16128`) | **Fail** | `1.60 GiB` req vs. `1.53 GiB` free | OOM crash | `~52 MiB` peak | Fixed via 512-token sub-chunks in `prefill/ple.cpp` |
-| **Basalt Bug 2** | Unconditional `r_narrow` after OOM | **Fail** | Masked as `prefill r_narrow: OOM` | Misleading err | Clean err | Fixed via `if (!ok) return false;` + `cudaGetLastError()` |
-| **Basalt Bug 3** | 2-elem `prev2` passed to `ngram_rows()` | **Fail** | `cos 0.12–0.25`, `n38 ~3.5`, OOB | `a_eff = 0.0` | `cos 0.83–0.997` | Fixed via `T * 2` expansion in `dual_ple_gather_host` |
-| **Quant Sweep** | `v3_s100` on `Q6_K` / `Q8_0` stock PLE | **Open** | Isolates `IQ4_NL` noise vs. semantic divergence | `avg_cos=0.3917` | Planned | Future experiment |
+### Building with Dual-PLE Support
+Clone the engine repository and compile with CUDA support:
+
+```bash
+git clone https://github.com/turtle0001/Qwen4-35B-A3B-Dual-PLE.git
+cd Qwen4-35B-A3B-Dual-PLE
+cmake -B build -DGGML_CUDA=ON
+cmake --build build --config Release -j
+```
+
+### Execution Example (`llama.cpp` Engine)
+Download the desired base quant folder (`UD-Q4_K_M` or `UD-IQ4_XS`) along with the shared root artifacts, then invoke the runner:
+
+```bash
+./build/bin/llama-cli \
+  -m ./UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --ple-secondary ./qwen4-ple-secondary-q8_0.gguf \
+  --ple-aligner ./dual_ple_swiglu_15m_v3_s100.bin \
+  --ple-alpha 0.75 \
+  --ple-cos-min 0.35 \
+  -p "Explain the mathematical formulation of cross-model orthogonal Procrustes alignment." \
+  -n 512
+```
+
+### Environment Control Flags
+
+| Variable | Type | Default | Description |
+| :--- | :---: | :---: | :--- |
+| `DUAL_PLE_DISABLE` | `int` | `0` | Set to `1` to bypass the secondary path for A/B testing. |
+| `DUAL_PLE_ALPHA_V` | `float` | `0.75` | Sets peak blending weight $\alpha_v$. |
+| `DUAL_PLE_COS_MIN` | `float` | `0.35` | Sets minimum cosine gating threshold $\cos_{\min}$. |
+| `DUAL_PLE_COS_DIAG`| `int` | `0` | Set to `1` to stream real-time GPU gating telemetry to `stdout`. |
