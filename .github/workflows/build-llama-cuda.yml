@@ -1,8 +1,16 @@
-name: Build llama.cpp Dual-PLE (CUDA)
+name: Build & Release llama.cpp Dual-PLE (CUDA)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "patches/llama.cpp/**"
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: false
+        default: "llama-cpp-dual-ple-latest"
       source_url:
         description: "unslothai/llama.cpp source tarball URL"
         required: false
@@ -13,10 +21,10 @@ on:
         default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build-fast:
+  build-and-release:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -28,8 +36,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build curl ca-certificates tar \
+            build-essential cmake ninja-build ccache curl ca-certificates tar \
             libssl-dev libcurl4-openssl-dev pkg-config
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: llama-dual-ple-linux-x64
+          max-size: 500M
 
       - name: Download unslothai/llama.cpp base source
         env:
@@ -46,10 +60,12 @@ jobs:
           cp -v patches/llama.cpp/src/models/models.h llama-src/src/models/models.h
           cp -v patches/llama.cpp/src/models/qwen4exp.cpp llama-src/src/models/qwen4exp.cpp
 
-      - name: Configure & Build (fast, reuses prebuilt libggml-cuda.so)
+      - name: Configure & Build (cached, reuses prebuilt libggml-cuda.so)
         run: |
           cmake -S llama-src -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DGGML_CUDA=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
@@ -85,9 +101,21 @@ jobs:
           mode: fast-hybrid (recompiled qwen4exp/llama + prebuilt libggml-cuda.so)
           built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
           INFO
-          ls -lh "${OUT}/"
           tar -czf "llama-cpp-dual-ple-cuda13.tar.gz" -C dist "llama-cpp-dual-ple-cuda13"
           ls -lh "llama-cpp-dual-ple-cuda13.tar.gz"
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'llama-cpp-dual-ple-latest' }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz --clobber
+          else
+            gh release create "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz \
+              --title "llama.cpp Dual-PLE (CUDA 13, Linux x64)" \
+              --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 libggml-cuda.so) built on top of unslothai/llama.cpp b13121-mix-284758d."
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
