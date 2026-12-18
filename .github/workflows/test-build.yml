@@ -1,0 +1,22 @@
+name: Test Build (gecici)
+on: workflow_dispatch
+
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merhaba
+        run: echo "GitHub Actions cloud'da calisiyor!"
+      - name: Derleyici testleri
+        run: |
+          gcc --version
+          cmake --version
+          make --version
+      - name: Sahte derleme + artifact
+        run: |
+          mkdir -p cikti
+          echo "test binary icerigi" > cikti/test-derleme.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-derleme
+          path: cikti/
