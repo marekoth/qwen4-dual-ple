@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "GitHub Release tag"
         required: false
-        default: "llama-cpp-dual-ple-latest"
+        default: "llama-cpp-qwen4-dual-ple-latest"
       source_url:
         description: "unslothai/llama.cpp source tarball URL"
         required: false
@@ -91,7 +91,7 @@ jobs:
           PREBUILT_URL: ${{ inputs.prebuilt_linux_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz' }}
           SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
-          OUT="dist/llama-cpp-dual-ple-cuda13"
+          OUT="dist/llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13"
           mkdir -p "${OUT}" prebuilt
           cp -av build/bin/* "${OUT}/"
           curl -fSL "${PREBUILT_URL}" -o prebuilt.tar.gz
@@ -111,19 +111,19 @@ jobs:
           mode: fast-hybrid (recompiled qwen4exp/llama + prebuilt libggml-cuda.so)
           built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
           INFO
-          tar -czf "llama-cpp-dual-ple-cuda13.tar.gz" -C dist "llama-cpp-dual-ple-cuda13"
-          ls -lh "llama-cpp-dual-ple-cuda13.tar.gz"
+          tar -czf "llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13.tar.gz" -C dist "llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13"
+          ls -lh "llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13.tar.gz"
 
       - name: Publish Linux asset to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'llama-cpp-dual-ple-latest' }}
+          TAG: ${{ inputs.release_tag || 'llama-cpp-qwen4-dual-ple-latest' }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz --clobber
+            gh release upload "${TAG}" llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13.tar.gz --clobber
           else
-            gh release create "${TAG}" llama-cpp-dual-ple-cuda13.tar.gz \
-              --title "llama.cpp Dual-PLE (CUDA 13, Linux & Windows x64)" \
+            gh release create "${TAG}" llama-cpp-qwen4-35b-a3b-dual-ple-linux-x64-cuda13.tar.gz \
+              --title "llama.cpp for Qwen4-35B-A3B Dual-PLE (CUDA 13, Linux & Windows x64)" \
               --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 backend) built on top of unslothai/llama.cpp b13121-mix-284758d."
           fi
 
@@ -179,7 +179,7 @@ jobs:
           PREBUILT_URL: ${{ inputs.prebuilt_win_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-windows-x64-cuda13-newer.zip' }}
           SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
-          $out = "dist/llama-cpp-dual-ple-win-x64-cuda13"
+          $out = "dist/llama-cpp-qwen4-35b-a3b-dual-ple-win-x64-cuda13"
           New-Item -ItemType Directory -Force -Path $out, prebuilt | Out-Null
           Copy-Item -Force build/bin/Release/* $out/
           curl.exe -fSL "$env:PREBUILT_URL" -o prebuilt.zip
@@ -203,19 +203,19 @@ jobs:
           mode: fast-hybrid (recompiled qwen4exp/llama + prebuilt ggml-cuda.dll)
           built_at: $((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"))
           "@ | Set-Content -Path (Join-Path $out "BUILD_INFO.txt")
-          Compress-Archive -Path $out -DestinationPath "llama-cpp-dual-ple-win-x64-cuda13.zip" -Force
-          Get-ChildItem "llama-cpp-dual-ple-win-x64-cuda13.zip" | Format-Table Name, Length
+          Compress-Archive -Path $out -DestinationPath "llama-cpp-qwen4-35b-a3b-dual-ple-win-x64-cuda13.zip" -Force
+          Get-ChildItem "llama-cpp-qwen4-35b-a3b-dual-ple-win-x64-cuda13.zip" | Format-Table Name, Length
 
       - name: Publish Windows asset to GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'llama-cpp-dual-ple-latest' }}
+          TAG: ${{ inputs.release_tag || 'llama-cpp-qwen4-dual-ple-latest' }}
         run: |
           if (gh release view $env:TAG 2>$null) {
-            gh release upload $env:TAG llama-cpp-dual-ple-win-x64-cuda13.zip --clobber
+            gh release upload $env:TAG llama-cpp-qwen4-35b-a3b-dual-ple-win-x64-cuda13.zip --clobber
           } else {
-            gh release create $env:TAG llama-cpp-dual-ple-win-x64-cuda13.zip `
-              --title "llama.cpp Dual-PLE (CUDA 13, Linux & Windows x64)" `
+            gh release create $env:TAG llama-cpp-qwen4-35b-a3b-dual-ple-win-x64-cuda13.zip `
+              --title "llama.cpp for Qwen4-35B-A3B Dual-PLE (CUDA 13, Linux & Windows x64)" `
               --notes "Ready-to-use Dual-PLE patched llama.cpp binaries (llama-server, llama-cli, llama-perplexity + prebuilt CUDA 13 backend) built on top of unslothai/llama.cpp b13121-mix-284758d."
           }
