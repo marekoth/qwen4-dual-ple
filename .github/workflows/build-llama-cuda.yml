@@ -1,0 +1,97 @@
+name: Build llama.cpp Dual-PLE (CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "unslothai/llama.cpp commit or tag"
+        required: false
+        default: "7c2e691728d3123e2d205308fb580c3532ea9ec5"
+      cuda_arch:
+        description: "CUDA SM architectures (e.g. 120 for RTX 5060 Ti, or 86;89;90;120)"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  build-cuda:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.1.2-devel-ubuntu24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Dual-PLE patches
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build curl ca-certificates tar git \
+            libssl-dev libcurl4-openssl-dev pkg-config
+
+      - name: Download unslothai/llama.cpp base source
+        env:
+          BASE_REF: ${{ inputs.base_ref || '7c2e691728d3123e2d205308fb580c3532ea9ec5' }}
+        run: |
+          rm -rf llama-src
+          mkdir -p llama-src
+          curl -sSL "https://github.com/unslothai/llama.cpp/archive/${BASE_REF}.tar.gz" \
+            | tar -xz --strip-components=1 -C llama-src
+
+      - name: Apply Dual-PLE modified files
+        run: |
+          cp -v patches/llama.cpp/src/models/models.h llama-src/src/models/models.h
+          cp -v patches/llama.cpp/src/models/qwen4exp.cpp llama-src/src/models/qwen4exp.cpp
+
+      - name: Configure & Build with CUDA
+        env:
+          CUDA_ARCH: ${{ inputs.cuda_arch || '120' }}
+        run: |
+          export LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}"
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+          cmake -S llama-src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_FA=ON \
+            -DGGML_CUDA_GRAPHS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_OPENSSL=ON
+          cmake --build build --config Release --target llama-server llama-cli llama-perplexity -j$(nproc)
+
+      - name: Package binaries
+        env:
+          CUDA_ARCH: ${{ inputs.cuda_arch || '120' }}
+          BASE_REF: ${{ inputs.base_ref || '7c2e691728d3123e2d205308fb580c3532ea9ec5' }}
+        run: |
+          SAFE_ARCH="$(echo "${CUDA_ARCH}" | tr ';' '-')"
+          OUT="dist/llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}"
+          mkdir -p "${OUT}"
+          cp -av build/bin/* "${OUT}/"
+          cat > "${OUT}/BUILD_INFO.txt" <<INFO
+          base_repo: unslothai/llama.cpp
+          base_ref: ${BASE_REF}
+          cuda_image: nvidia/cuda:13.1.2-devel-ubuntu24.04
+          cuda_arch: ${CUDA_ARCH}
+          built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          INFO
+          ls -lh "${OUT}/"
+          tar -czf "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}.tar.gz" -C dist "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}"
+          ls -lh "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-dual-ple-cuda13
+          path: llama-cpp-dual-ple-cuda13-sm*.tar.gz
+          retention-days: 30
