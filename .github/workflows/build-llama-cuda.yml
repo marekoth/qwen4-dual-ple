@@ -7,20 +7,18 @@ on:
         description: "unslothai/llama.cpp source tarball URL"
         required: false
         default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz"
-      cuda_arch:
-        description: "CUDA SM architectures (e.g. 120 for RTX 5060 Ti, or 86;89;90;120)"
+      prebuilt_cuda_url:
+        description: "Prebuilt CUDA 13 app archive URL (for libggml-cuda.so)"
         required: false
-        default: "120"
+        default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz"
 
 permissions:
   contents: read
 
 jobs:
-  build-cuda:
+  build-fast:
     runs-on: ubuntu-24.04
-    container:
-      image: nvidia/cuda:13.1.2-devel-ubuntu24.04
-    timeout-minutes: 90
+    timeout-minutes: 20
 
     steps:
       - name: Checkout Dual-PLE patches
@@ -28,9 +26,9 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build curl ca-certificates tar git \
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build curl ca-certificates tar \
             libssl-dev libcurl4-openssl-dev pkg-config
 
       - name: Download unslothai/llama.cpp base source
@@ -39,29 +37,20 @@ jobs:
         run: |
           rm -rf llama-src source.tar.gz
           mkdir -p llama-src
-          echo "Downloading: ${SOURCE_URL}"
           curl -fSL "${SOURCE_URL}" -o source.tar.gz
           tar -xzf source.tar.gz --strip-components=1 -C llama-src
           rm -f source.tar.gz
-          ls -la llama-src/src/models/qwen4exp.cpp llama-src/src/models/models.h
 
       - name: Apply Dual-PLE modified files
         run: |
           cp -v patches/llama.cpp/src/models/models.h llama-src/src/models/models.h
           cp -v patches/llama.cpp/src/models/qwen4exp.cpp llama-src/src/models/qwen4exp.cpp
 
-      - name: Configure & Build with CUDA
-        env:
-          CUDA_ARCH: ${{ inputs.cuda_arch || '120' }}
+      - name: Configure & Build (fast, reuses prebuilt libggml-cuda.so)
         run: |
-          export LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}"
-          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -S llama-src -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
-            -DGGML_CUDA=ON \
-            -DGGML_CUDA_FA=ON \
-            -DGGML_CUDA_GRAPHS=ON \
+            -DGGML_CUDA=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
             -DBUILD_SHARED_LIBS=ON \
@@ -72,29 +61,37 @@ jobs:
             -DLLAMA_OPENSSL=ON
           cmake --build build --config Release --target llama-server llama-cli llama-perplexity -j$(nproc)
 
-      - name: Package binaries
+      - name: Fetch prebuilt libggml-cuda.so & Package
         env:
-          CUDA_ARCH: ${{ inputs.cuda_arch || '120' }}
+          PREBUILT_URL: ${{ inputs.prebuilt_cuda_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/app-b13121-mix-284758d-linux-x64-cuda13-newer.tar.gz' }}
           SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
-          SAFE_ARCH="$(echo "${CUDA_ARCH}" | tr ';' '-')"
-          OUT="dist/llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}"
-          mkdir -p "${OUT}"
+          OUT="dist/llama-cpp-dual-ple-cuda13"
+          mkdir -p "${OUT}" prebuilt
           cp -av build/bin/* "${OUT}/"
+          curl -fSL "${PREBUILT_URL}" -o prebuilt.tar.gz
+          tar -xzf prebuilt.tar.gz -C prebuilt
+          rm -f prebuilt.tar.gz
+          CUDA_SO="$(find prebuilt -name 'libggml-cuda.so*' | head -n 1)"
+          if [ -z "${CUDA_SO}" ]; then
+            echo "ERROR: libggml-cuda.so not found in prebuilt archive!"
+            exit 1
+          fi
+          cp -av "$(dirname "${CUDA_SO}")"/libggml-cuda.so* "${OUT}/"
           cat > "${OUT}/BUILD_INFO.txt" <<INFO
           base_repo: unslothai/llama.cpp
           source_url: ${SOURCE_URL}
-          cuda_image: nvidia/cuda:13.1.2-devel-ubuntu24.04
-          cuda_arch: ${CUDA_ARCH}
+          prebuilt_cuda_url: ${PREBUILT_URL}
+          mode: fast-hybrid (recompiled qwen4exp/llama + prebuilt libggml-cuda.so)
           built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
           INFO
           ls -lh "${OUT}/"
-          tar -czf "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}.tar.gz" -C dist "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}"
-          ls -lh "llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}.tar.gz"
+          tar -czf "llama-cpp-dual-ple-cuda13.tar.gz" -C dist "llama-cpp-dual-ple-cuda13"
+          ls -lh "llama-cpp-dual-ple-cuda13.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: llama-cpp-dual-ple-cuda13
-          path: llama-cpp-dual-ple-cuda13-sm*.tar.gz
+          path: llama-cpp-dual-ple-cuda13.tar.gz
           retention-days: 30
