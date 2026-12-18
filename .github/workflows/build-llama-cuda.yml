@@ -3,10 +3,10 @@ name: Build llama.cpp Dual-PLE (CUDA)
 on:
   workflow_dispatch:
     inputs:
-      base_ref:
-        description: "unslothai/llama.cpp commit or tag"
+      source_url:
+        description: "unslothai/llama.cpp source tarball URL"
         required: false
-        default: "7c2e691728d3123e2d205308fb580c3532ea9ec5"
+        default: "https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz"
       cuda_arch:
         description: "CUDA SM architectures (e.g. 120 for RTX 5060 Ti, or 86;89;90;120)"
         required: false
@@ -35,12 +35,15 @@ jobs:
 
       - name: Download unslothai/llama.cpp base source
         env:
-          BASE_REF: ${{ inputs.base_ref || '7c2e691728d3123e2d205308fb580c3532ea9ec5' }}
+          SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
-          rm -rf llama-src
+          rm -rf llama-src source.tar.gz
           mkdir -p llama-src
-          curl -sSL "https://github.com/unslothai/llama.cpp/archive/${BASE_REF}.tar.gz" \
-            | tar -xz --strip-components=1 -C llama-src
+          echo "Downloading: ${SOURCE_URL}"
+          curl -fSL "${SOURCE_URL}" -o source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1 -C llama-src
+          rm -f source.tar.gz
+          ls -la llama-src/src/models/qwen4exp.cpp llama-src/src/models/models.h
 
       - name: Apply Dual-PLE modified files
         run: |
@@ -72,7 +75,7 @@ jobs:
       - name: Package binaries
         env:
           CUDA_ARCH: ${{ inputs.cuda_arch || '120' }}
-          BASE_REF: ${{ inputs.base_ref || '7c2e691728d3123e2d205308fb580c3532ea9ec5' }}
+          SOURCE_URL: ${{ inputs.source_url || 'https://github.com/unslothai/llama.cpp/releases/download/b13121-mix-284758d/llama.cpp-source-commit-7c2e691728d3123e2d205308fb580c3532ea9ec5.tar.gz' }}
         run: |
           SAFE_ARCH="$(echo "${CUDA_ARCH}" | tr ';' '-')"
           OUT="dist/llama-cpp-dual-ple-cuda13-sm${SAFE_ARCH}"
@@ -80,7 +83,7 @@ jobs:
           cp -av build/bin/* "${OUT}/"
           cat > "${OUT}/BUILD_INFO.txt" <<INFO
           base_repo: unslothai/llama.cpp
-          base_ref: ${BASE_REF}
+          source_url: ${SOURCE_URL}
           cuda_image: nvidia/cuda:13.1.2-devel-ubuntu24.04
           cuda_arch: ${CUDA_ARCH}
           built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
