@@ -10,12 +10,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <mutex>
+#include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
+#endif
 
 namespace {
 struct DualPleState {
@@ -33,7 +43,12 @@ struct DualPleState {
     float cos_power = 1.0f;
     const uint8_t * mmap_base = nullptr;
     size_t mmap_size = 0;
+#ifdef _WIN32
+    HANDLE win_file = INVALID_HANDLE_VALUE;
+    HANDLE win_map  = nullptr;
+#else
     int fd = -1;
+#endif
     uint64_t data_offset = 224;
     std::vector<float> t_star; // [2048, 2048] row-major
     // MLP / SwiGLU weights (in=2048, hidden=4096, out=2048)
@@ -98,6 +113,40 @@ struct DualPleState {
             return;
         }
 
+        const size_t expected_min = (size_t) data_offset + 320001536ULL * 136ULL;
+#ifdef _WIN32
+        win_file = ::CreateFileA(gguf_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (win_file == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error(format("Dual-PLE: failed to open %s", gguf_path));
+        }
+        LARGE_INTEGER fsz {};
+        if (!::GetFileSizeEx(win_file, &fsz)) {
+            ::CloseHandle(win_file);
+            win_file = INVALID_HANDLE_VALUE;
+            throw std::runtime_error(format("Dual-PLE: GetFileSizeEx failed for %s", gguf_path));
+        }
+        mmap_size = (size_t) fsz.QuadPart;
+        if (mmap_size < expected_min) {
+            ::CloseHandle(win_file);
+            win_file = INVALID_HANDLE_VALUE;
+            throw std::runtime_error(format("Dual-PLE: unexpected file size %zu < %zu", mmap_size, expected_min));
+        }
+        win_map = ::CreateFileMappingA(win_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!win_map) {
+            ::CloseHandle(win_file);
+            win_file = INVALID_HANDLE_VALUE;
+            throw std::runtime_error(format("Dual-PLE: CreateFileMappingA failed for %s", gguf_path));
+        }
+        void * p = ::MapViewOfFile(win_map, FILE_MAP_READ, 0, 0, 0);
+        if (!p) {
+            ::CloseHandle(win_map);
+            ::CloseHandle(win_file);
+            win_map = nullptr;
+            win_file = INVALID_HANDLE_VALUE;
+            throw std::runtime_error(format("Dual-PLE: MapViewOfFile failed for %s", gguf_path));
+        }
+        mmap_base = static_cast<const uint8_t *>(p);
+#else
         fd = ::open(gguf_path, O_RDONLY);
         if (fd < 0) {
             throw std::runtime_error(format("Dual-PLE: failed to open %s", gguf_path));
@@ -109,7 +158,6 @@ struct DualPleState {
             throw std::runtime_error(format("Dual-PLE: fstat failed for %s", gguf_path));
         }
         mmap_size = (size_t) st.st_size;
-        const size_t expected_min = (size_t) data_offset + 320001536ULL * 136ULL;
         if (mmap_size < expected_min) {
             ::close(fd);
             fd = -1;
@@ -123,6 +171,7 @@ struct DualPleState {
         }
         ::madvise(p, mmap_size, MADV_RANDOM);
         mmap_base = static_cast<const uint8_t *>(p);
+#endif
 
         if (mlp_path && *mlp_path) {
             FILE * fm = std::fopen(mlp_path, "rb");
@@ -192,12 +241,24 @@ struct DualPleState {
                     count_tokens, alpha_v, cos_min, cos_power);
             std::fflush(stderr);
         }
+#ifdef _WIN32
+        if (mmap_base) {
+            ::UnmapViewOfFile(mmap_base);
+        }
+        if (win_map) {
+            ::CloseHandle(win_map);
+        }
+        if (win_file != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(win_file);
+        }
+#else
         if (mmap_base && mmap_base != MAP_FAILED) {
             ::munmap(const_cast<uint8_t *>(mmap_base), mmap_size);
         }
         if (fd >= 0) {
             ::close(fd);
         }
+#endif
     }
 };
 } // namespace
